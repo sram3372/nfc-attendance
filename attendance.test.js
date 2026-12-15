@@ -135,3 +135,12 @@ test("mocked Google and Supabase handoff", async (t) => {
   assert.match((await send("", headers, body)).html, /checked in/);
   assert.deepEqual(calls[1], { claim: calls[0].claim, student: user.email });
 });
+
+test("Arx trial notice permits only a single empty marker with a valid MAC", () => {
+  const flag = "_____TRIAL_VERSION______NOT_FOR_PRODUCTION_____";
+  const data = "&picc_data=" + p + "&enc=" + key + "&cmac=367d1cfd135dd390";
+  assert.deepEqual(scan(flag + data), { card: "04112233445566", reading: 66051 });
+  for (const q of [flag + "=x" + data, flag + "X" + data, flag + "&" + flag + data,
+    flag + data + "&email=x", flag + data.slice(0, -1) + "1", flag + "&e=" + p + m])
+    assert.equal(scan(q), undefined);
+});
