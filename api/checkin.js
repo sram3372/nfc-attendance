@@ -1,146 +1,125 @@
-// api/checkin.js
-// This is the "judge" — it checks every tap and logs valid ones.
-
-const crypto = require('crypto');
-const { createClient } = require('@supabase/supabase-js');
-
-const TAG_KEY = Buffer.from(process.env.TAG_AES_KEY_HEX, 'hex');
-const supabase = createClient(process.env.SUPABASE_URL, process.env.SUPABASE_SERVICE_ROLE_KEY);
-
-function decryptPicc(piccHex) {
-  try {
-    const piccBytes = Buffer.from(piccHex, 'hex');
-    const decipher = crypto.createDecipheriv('aes-128-cbc', TAG_KEY, Buffer.alloc(16, 0));
-    decipher.setAutoPadding(false);
-    const plain = Buffer.concat([decipher.update(piccBytes), decipher.final()]);
-    const uid = plain.subarray(1, 8).toString('hex').toUpperCase();
-    const counter = plain[8] | (plain[9] << 8) | (plain[10] << 16);
-    return { uid, counter, plain };
-  } catch {
-    return null;
-  }
-}
-
-function aesEcbEncryptBlock(key, block) {
-  const cipher = crypto.createCipheriv('aes-128-ecb', key, null);
-  cipher.setAutoPadding(false);
-  return Buffer.concat([cipher.update(block), cipher.final()]);
-}
-
-function shl1(b) {
-  const out = Buffer.alloc(16);
-  let carry = 0;
-  for (let i = 15; i >= 0; i--) {
-    const v = (b[i] << 1) | carry;
-    out[i] = v & 0xff;
-    carry = (v >> 8) & 1;
-  }
-  return out;
-}
-
-function xor(a, b) {
-  const out = Buffer.alloc(16);
-  for (let i = 0; i < 16; i++) out[i] = a[i] ^ b[i];
-  return out;
-}
-
-function cmac(key, data) {
-  const L = aesEcbEncryptBlock(key, Buffer.alloc(16, 0));
-  let K1 = shl1(L);
-  if (L[0] & 0x80) K1[15] ^= 0x87;
-  let K2 = shl1(K1);
-  if (K1[0] & 0x80) K2[15] ^= 0x87;
-
-  const n = Math.max(1, Math.ceil(data.length / 16));
-  const complete = data.length > 0 && data.length % 16 === 0;
-  const blocks = [];
-  for (let i = 0; i < n - 1; i++) blocks.push(data.subarray(i * 16, (i + 1) * 16));
-
-  let lastBlock;
-  if (complete) {
-    lastBlock = xor(data.subarray((n - 1) * 16), K1);
-  } else {
-    const rem = data.subarray((n - 1) * 16);
-    const padded = Buffer.alloc(16, 0);
-    rem.copy(padded);
-    padded[rem.length] = 0x80;
-    lastBlock = xor(padded, K2);
-  }
-
-  let X = Buffer.alloc(16, 0);
-  for (const blk of blocks) X = aesEcbEncryptBlock(key, xor(X, blk));
-  return aesEcbEncryptBlock(key, xor(X, lastBlock));
-}
-
-// Derives the one-time-per-tap session key the tag itself used to sign this tap,
-// per NXP's official NTAG 424 DNA SUN spec (application note AN12196).
-function deriveSdmMacSessionKey(masterKey, uidHex, counter) {
-  const uidBytes = Buffer.from(uidHex, 'hex'); // 7 bytes
-  const counterBytes = Buffer.from([counter & 0xff, (counter >> 8) & 0xff, (counter >> 16) & 0xff]);
-  const sv2 = Buffer.concat([
-    Buffer.from([0x3c, 0xc3, 0x00, 0x01, 0x00, 0x80]),
-    uidBytes,
-    counterBytes,
-  ]);
-  return cmac(masterKey, sv2); // 16-byte derived key
-}
-
-// NXP's SDM MAC truncation: take every second byte (odd positions) of the 16-byte CMAC
-function truncateMac(fullMac) {
-  const out = Buffer.alloc(8);
-  for (let i = 0; i < 8; i++) out[i] = fullMac[1 + i * 2];
-  return out;
-}
-
-module.exports = async (req, res) => {
-  const { picc_data, cmac: cmacParam, email } = req.query;
-
-  if (!picc_data || !cmacParam) return html(res, 'Invalid Scan', 'Missing tag data.', '#d9534f');
-
-  const decrypted = decryptPicc(picc_data);
-  if (!decrypted) return html(res, 'Verification Failed', 'Could not read tag.', '#d9534f');
-
-  const sessionKey = deriveSdmMacSessionKey(TAG_KEY, decrypted.uid, decrypted.counter);
-  // No SDMEncFileData is mirrored in our URL (only picc_data + cmac), so the
-  // final CMAC is computed over an EMPTY message using the derived session key.
-  const macInput = Buffer.alloc(0);
-  const fullMac = cmac(sessionKey, macInput);
-  const expected = truncateMac(fullMac).toString('hex').toUpperCase();
-
-  if (expected !== cmacParam.toUpperCase()) {
-    return html(res, 'Fraud Alert (DEBUG)',
-      `Decrypted UID: ${decrypted.uid}<br>` +
-      `Decrypted counter: ${decrypted.counter}<br>` +
-      `Decrypted plaintext (hex): ${decrypted.plain.toString('hex').toUpperCase()}<br>` +
-      `Server expected CMAC: ${expected}<br>` +
-      `Tag sent CMAC: ${cmacParam.toUpperCase()}<br>` +
-      `Raw picc_data received: ${picc_data}`,
-      '#d9534f');
-  }
-
-  const { data: tagRow } = await supabase.from('tags').select('*').eq('uid', decrypted.uid).single();
-  if (!tagRow) return html(res, 'Unknown Tag', 'This tag is not registered.', '#d9534f');
-  if (decrypted.counter <= tagRow.last_counter) {
-    return html(res, 'Already Used', 'This link has already been used.', '#d9534f');
-  }
-
-  if (!email) return html(res, 'Login Required', 'Please sign in with your Google account first.', '#f0ad4e');
-
-  const { data: rosterRow } = await supabase.from('roster').select('*').eq('email', email).single();
-  if (!rosterRow) return html(res, 'Not on Roster', `${email} is not recognized.`, '#f0ad4e');
-
-  await supabase.from('tags').update({ last_counter: decrypted.counter }).eq('uid', decrypted.uid);
-  await supabase.from('attendance_log').insert({
-    email, uid: decrypted.uid, tap_counter: decrypted.counter, status: 'verified',
+const { verify } = require("../lib/card");
+const { OAuth2Client } = require("google-auth-library");
+const { randomBytes, createHash } = require("node:crypto");
+const google = new OAuth2Client();
+const env = process.env;
+const hash = (x) => createHash("sha256").update(x).digest("hex");
+async function rpc(name, args) {
+  const key = env.SUPABASE_SERVICE_ROLE_KEY;
+  const headers = { apikey: key, "Content-Type": "application/json" };
+  if (key.startsWith("ey")) headers.Authorization = "Bearer " + key;
+  const r = await fetch(env.SUPABASE_URL + "/rest/v1/rpc/roll_" + name, {
+    method: "POST",
+    headers,
+    body: JSON.stringify(args),
+    signal: AbortSignal.timeout(6000),
   });
-
-  return html(res, 'Attendance Confirmed', `Welcome, ${rosterRow.full_name || email}!`, '#5cb85c');
-};
-
-function html(res, title, message, color) {
-  res.setHeader('Content-Type', 'text/html');
-  res.status(200).send(`<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width, initial-scale=1">
-  <style>body{font-family:-apple-system,sans-serif;text-align:center;padding:40px 20px;background:#f9f9f9}
-  .card{max-width:400px;margin:auto;background:#fff;padding:30px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,.08)}
-  h2{color:${color}}</style></head><body><div class="card"><h2>${title}</h2><p>${message}</p></div></body></html>`);
+  if (!r.ok) throw Error("db");
+  return r.json();
 }
+module.exports = async (req, res) => {
+  res.setHeader("Cache-Control", "private, no-store");
+  res.setHeader("Referrer-Policy", "strict-origin");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  const page = (title, body = "", status = 200) => {
+    res.statusCode = status;
+    res.end(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><title>Class attendance</title>
+ <style>body{background:#eff5f2;color:#123c36;font:18px/1.5 system-ui;margin:10vh auto;padding:24px;max-width:420px}main{border-top:5px solid #177960;padding:25px 0}b{letter-spacing:2px;font-size:13px}h1{line-height:1.1}</style><main><b>CLASS ATTENDANCE</b><h1>${title}</h1>${body}</main>`);
+  };
+  const invalid = () =>
+    page(
+      "Tap the card again",
+      "This scan is invalid or has already been used.",
+      400,
+    );
+  try {
+    const url = new URL(req.url, "https://localhost");
+    const token = (req.headers.cookie || "").match(
+      /(?:^|; )__Host-roll=([a-f0-9]{64})(?:;|$)/,
+    )?.[1];
+    const id = env.GOOGLE_CLIENT_ID;
+    if (req.method === "GET" && url.pathname === "/api/checkin" && !url.search)
+      return invalid();
+    if (!/^[\w-]+\.apps\.googleusercontent\.com$/.test(id)) throw Error();
+    if (req.method === "POST") {
+      if (
+        !token ||
+        req.headers.origin !== env.APP_ORIGIN ||
+        req.headers["content-type"] !== "application/json" ||
+        typeof req.body?.credential !== "string"
+      )
+        return invalid();
+      let user;
+      try {
+        user = (
+          await google.verifyIdToken({
+            idToken: req.body.credential,
+            audience: id,
+          })
+        ).getPayload();
+      } catch {
+        return invalid();
+      }
+      if (
+        user.nonce !== hash("google" + token) ||
+        user.email_verified !== true ||
+        !user.email ||
+        !user.sub ||
+        (!user.hd && !user.email.endsWith("@gmail.com"))
+      )
+        return invalid();
+      const result = await rpc("finish", {
+        claim: hash(token),
+        student: user.email.toLowerCase(),
+      });
+      res.setHeader(
+        "Set-Cookie",
+        "__Host-roll=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0",
+      );
+      const messages = {
+        saved: "You’re checked in.",
+        already: "Already checked in.",
+        denied: "Account missing from the class list. Ask your teacher.",
+        expired: "Time ran out. Tap again.",
+      };
+      if (!Object.hasOwn(messages, result)) throw Error();
+      return page(messages[result]);
+    }
+    if (req.method !== "GET") return invalid();
+    if (url.search === "?signin" && token) {
+      return page(
+        "Confirm attendance",
+        `<p>Choose your school Google account within 90 seconds.</p><div id="button"></div><p id="help">If the button doesn’t load, open in Safari or Chrome and tap again.</p>
+ <script>function start(){
+ google.accounts.id.initialize({client_id:"${id}",nonce:"${hash("google" + token)}",callback:async({credential})=>{
+ document.querySelector('main').textContent='Checking…'
+ try{const r=await fetch('/api/checkin',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({credential})})
+ document.open();document.write(await r.text());document.close()}catch{location.reload()}
+ }})
+ google.accounts.id.renderButton(document.getElementById('button'),{theme:'outline',size:'large'})
+ }</script><script src="https://accounts.google.com/gsi/client" async onload="start()"></script>`,
+      );
+    }
+    const scan = verify(url.searchParams, env.TAG_AES_KEY_HEX);
+    if (!scan) return invalid();
+    const secret = randomBytes(32).toString("hex");
+    const result = await rpc("start", { ...scan, claim: hash(secret) });
+    if (result === "closed")
+      return page(
+        "Attendance is closed.",
+        "Ask your teacher when to tap again.",
+      );
+    if (result !== "ready") return invalid();
+    res.setHeader(
+      "Set-Cookie",
+      "__Host-roll=" +
+        secret +
+        "; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=90",
+    );
+    res.writeHead(303, { Location: "/api/checkin?signin" });
+    res.end();
+  } catch {
+    page("Check-in unavailable", "Please ask your teacher for help.", 503);
+  }
+};
