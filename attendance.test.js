@@ -139,8 +139,29 @@ test("mocked Google and Supabase handoff", async (t) => {
 test("Arx trial notice permits only a single empty marker with a valid MAC", () => {
   const flag = "_____TRIAL_VERSION______NOT_FOR_PRODUCTION_____";
   const data = "&picc_data=" + p + "&enc=" + key + "&cmac=367d1cfd135dd390";
-  assert.deepEqual(scan(flag + data), { card: "04112233445566", reading: 66051 });
-  for (const q of [flag + "=x" + data, flag + "X" + data, flag + "&" + flag + data,
-    flag + data + "&email=x", flag + data.slice(0, -1) + "1", flag + "&e=" + p + m])
+  assert.deepEqual(scan(flag + data), {
+    card: "04112233445566",
+    reading: 66051,
+  });
+  for (const q of [
+    flag + "=x" + data,
+    flag + "X" + data,
+    flag + "&" + flag + data,
+    flag + data + "&email=x",
+    flag + data.slice(0, -1) + "1",
+    flag + "&e=" + p + m,
+  ])
     assert.equal(scan(q), undefined);
+});
+
+test("NFC Developer App legacy key derivation matches independent Python vector", () => {
+  const base =
+    "picc_data=68ce0eac90caa2143eeaa827f968b685&enc=" +
+    key +
+    "&cmac=2042b8634f16a97b";
+  const q = "_____TRIAL_VERSION______NOT_FOR_PRODUCTION_____&" + base;
+  assert.deepEqual(scan(q), { card: "04112233445566", reading: 66051 });
+  assert.equal(scan(q.slice(0, -1) + "0"), undefined);
+  assert.equal(scan(q, "1".repeat(32)), undefined);
+  assert.equal(scan(base), undefined);
 });
